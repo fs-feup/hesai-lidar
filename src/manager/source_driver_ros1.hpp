@@ -37,6 +37,7 @@
 #include "hesai_ros_driver/LossPacket.h"
 #include "hesai_ros_driver/Ptp.h"
 #include "hesai_ros_driver/Firetime.h"
+#include <sensor_msgs/Imu.h>
 #include <boost/thread.hpp>
 #include "source_drive_common.hpp"
 
@@ -56,11 +57,7 @@ public:
     ros::MultiThreadedSpinner spinner(2); 
     spinner.spin();
   }
-  #ifdef __CUDACC__
-    std::shared_ptr<HesaiLidarSdkGpu<LidarPointXYZIRT>> driver_ptr_;
-  #else
-    std::shared_ptr<HesaiLidarSdk<LidarPointXYZIRT>> driver_ptr_;
-  #endif
+  std::shared_ptr<HesaiLidarSdk<LidarPointXYZIRT>> driver_ptr_;
 protected:
   // Save Correction file subscribed by "ros_recv_correction_topic"
   void RecieveCorrection(const std_msgs::UInt8MultiArray& msg);
@@ -78,6 +75,8 @@ protected:
   void SendPTP(const uint8_t& ptp_lock_offset, const u8Array_t& ptp_status);
   // Used to publish the firetime correction 
   void SendFiretime(const double *firetime_correction_);
+  // Used to publish the imu packet
+  void SendImuConfig(const LidarImuData& msg);
   // Convert ptp lock offset, status into ROS message
   hesai_ros_driver::Ptp ToRosMsg(const uint8_t& ptp_lock_offset, const u8Array_t& ptp_status);
   // Convert packet loss condition into ROS message
@@ -90,6 +89,12 @@ protected:
   hesai_ros_driver::UdpFrame ToRosMsg(const UdpFrame_t& ros_msg, double timestamp);
   // Convert double[512] to float64[512]
   hesai_ros_driver::Firetime ToRosMsg(const double *firetime_correction_);
+  // Convert imu, imu into ROS message
+  sensor_msgs::Imu ToRosMsg(const LidarImuData& firetime_correction_);
+  // Convert Linear Acceleration from g to m/s^2
+  double From_g_To_ms2(double g);
+  // Convert Angular Velocity from degree/s to radian/s
+  double From_degs_To_rads(double degree);
   // publish point
   std::shared_ptr<ros::NodeHandle> nh_;
   ros::Publisher pub_;
@@ -106,6 +111,7 @@ protected:
   ros::Publisher loss_pub_;
   ros::Publisher ptp_pub_;
   ros::Subscriber crt_sub_;
+  ros::Publisher imu_pub_;
 };
 
 
@@ -120,6 +126,10 @@ inline void SourceDriver::Init(const YAML::Node& config)
   nh_ = std::unique_ptr<ros::NodeHandle>(new ros::NodeHandle());
   if (driver_param.input_param.send_point_cloud_ros) {
     pub_ = nh_->advertise<sensor_msgs::PointCloud2>(driver_param.input_param.ros_send_point_topic, 10);
+  }
+
+  if (driver_param.input_param.send_imu_ros) {
+    imu_pub_ = nh_->advertise<sensor_msgs::Imu>(driver_param.input_param.ros_send_imu_topic, 10);
   }
   
   if (driver_param.input_param.ros_send_packet_loss_topic != NULL_TOPIC) {
@@ -141,7 +151,7 @@ inline void SourceDriver::Init(const YAML::Node& config)
     } 
   }
 
-  if (driver_param.input_param.send_packet_ros && driver_param.input_param.source_type != DATA_FROM_ROS_PACKET) {
+  if (driver_param.input_param.send_packet_ros) {
     pkt_pub_ = nh_->advertise<hesai_ros_driver::UdpFrame>(driver_param.input_param.ros_send_packet_topic, 10);
   }
 
@@ -155,15 +165,18 @@ inline void SourceDriver::Init(const YAML::Node& config)
     driver_param.decoder_param.enable_udp_thread = false;
     subscription_spin_thread_ = new boost::thread(boost::bind(&SourceDriver::SpinRos1,this));
   }
-  #ifdef __CUDACC__
-    driver_ptr_.reset(new HesaiLidarSdkGpu<LidarPointXYZIRT>());
-    driver_param.decoder_param.enable_parser_thread = false;
-  #else
-    driver_ptr_.reset(new HesaiLidarSdk<LidarPointXYZIRT>());
-    driver_param.decoder_param.enable_parser_thread = true;
-  #endif
-  driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendPointCloud, this, std::placeholders::_1));
-  if(driver_param.input_param.send_packet_ros && driver_param.input_param.source_type != DATA_FROM_ROS_PACKET){
+
+  driver_ptr_.reset(new HesaiLidarSdk<LidarPointXYZIRT>());
+  driver_param.decoder_param.enable_parser_thread = true;
+  if (driver_param.input_param.send_point_cloud_ros) {
+    driver_ptr_->RegRecvCallback([this](const hesai::lidar::LidarDecodedFrame<hesai::lidar::LidarPointXYZIRT>& frame) {  
+      this->SendPointCloud(frame);  
+    }); 
+  }
+  if (driver_param.input_param.send_imu_ros) {
+    driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendImuConfig, this, std::placeholders::_1));
+  }
+  if (driver_param.input_param.send_packet_ros) {
     driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendPacket, this, std::placeholders::_1, std::placeholders::_2)) ;
   }
   if (driver_param.input_param.ros_send_packet_loss_topic != NULL_TOPIC) {
@@ -229,6 +242,11 @@ inline void SourceDriver::SendFiretime(const double *firetime_correction_)
   firetime_pub_.publish(ToRosMsg(firetime_correction_));
 }
 
+inline void SourceDriver::SendImuConfig(const LidarImuData& msg)
+{
+  imu_pub_.publish(ToRosMsg(msg));
+}
+
 inline sensor_msgs::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFrame<LidarPointXYZIRT>& frame, const std::string& frame_id)
 {
   sensor_msgs::PointCloud2 ros_msg;
@@ -276,7 +294,12 @@ inline sensor_msgs::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFrame<L
   }
   printf("frame:%d points:%u packet:%d start time:%lf end time:%lf\n",frame.frame_index, frame.points_num, frame.packet_num, frame.points[0].timestamp, frame.points[frame.points_num - 1].timestamp) ;
   // ros_msg.header.seq = s;
-  ros_msg.header.stamp = ros::Time().fromSec(frame.points[0].timestamp);
+  int64_t sec = static_cast<int64_t>(frame.points[0].timestamp);  
+  if (sec <= std::numeric_limits<int32_t>::max()) {
+    ros_msg.header.stamp = ros::Time().fromSec(frame.points[0].timestamp);
+  } else {
+    printf("ros1 does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", frame.points[0].timestamp);
+  }
   ros_msg.header.frame_id = frame_id_;
   return ros_msg;
 }
@@ -290,7 +313,12 @@ inline hesai_ros_driver::UdpFrame SourceDriver::ToRosMsg(const UdpFrame_t& ros_m
     memcpy(&rawpacket.data[0], &ros_msg[i].buffer[0], ros_msg[i].packet_len);
     rs_msg.packets.push_back(rawpacket);
   }
-  rs_msg.header.stamp = ros::Time().fromSec(timestamp);
+  int64_t sec = static_cast<int64_t>(timestamp);  
+  if (sec <= std::numeric_limits<int32_t>::max()) {
+    rs_msg.header.stamp = ros::Time().fromSec(timestamp);
+  } else {
+    printf("ros1 does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", timestamp);
+  }
   rs_msg.header.frame_id = frame_id_;
   return rs_msg;
 }
@@ -325,6 +353,25 @@ inline hesai_ros_driver::Firetime SourceDriver::ToRosMsg(const double *firetime_
   return msg;
 }
 
+inline sensor_msgs::Imu SourceDriver::ToRosMsg(const LidarImuData &imu_config_)
+{
+  sensor_msgs::Imu ros_msg;
+  int64_t sec = static_cast<int64_t>(imu_config_.timestamp);  
+  if (sec <= std::numeric_limits<int32_t>::max()) {
+    ros_msg.header.stamp = ros::Time().fromSec(imu_config_.timestamp);
+  } else {
+    printf("ros1 does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", imu_config_.timestamp);
+  }
+  ros_msg.header.frame_id = frame_id_;
+  ros_msg.linear_acceleration.x = From_g_To_ms2(imu_config_.imu_accel_x);
+  ros_msg.linear_acceleration.y = From_g_To_ms2(imu_config_.imu_accel_y);
+  ros_msg.linear_acceleration.z = From_g_To_ms2(imu_config_.imu_accel_z);
+  ros_msg.angular_velocity.x = From_degs_To_rads(imu_config_.imu_ang_vel_x);
+  ros_msg.angular_velocity.y = From_degs_To_rads(imu_config_.imu_ang_vel_y);
+  ros_msg.angular_velocity.z = From_degs_To_rads(imu_config_.imu_ang_vel_z);
+  return ros_msg;
+}
+
 inline void SourceDriver::RecievePacket(const hesai_ros_driver::UdpFrame& msg)
 {
   for (size_t i = 0; i < msg.packets.size(); i++) {
@@ -341,4 +388,13 @@ inline void SourceDriver::RecieveCorrection(const std_msgs::UInt8MultiArray& msg
       break;
     }
   }
+}
+inline double SourceDriver::From_g_To_ms2(double g)
+{
+  return g * 9.80665;
+}
+
+inline double SourceDriver::From_degs_To_rads(double degree)
+{
+  return degree * M_PI / 180.0;
 }
