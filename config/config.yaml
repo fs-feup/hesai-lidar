@@ -54,10 +54,10 @@ lidar:
       z: 0
       roll: 0
       pitch: 0
-      yaw: 1.5707963268
+      yaw: 1.53763507
       #fov config, [fov_start, fov_end] range [1, 359], [-1, -1]means use default
-      fov_start: 90
-      fov_end:  270
+      fov_start: 92
+      fov_end:  272
       # other config
       enable_packet_loss_tool: true         # enable the udp packet loss detection tool
       distance_correction_flag: true       # set to true when optical centre correction needs to be turned on
